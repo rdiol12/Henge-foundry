@@ -12,6 +12,14 @@ private enum HengeJITWork {
     static let queue = DispatchQueue(label: "com.henge.app.jit-helper")
 
     static func handle(_ request: HengeJITRequest) -> HengeJITRequest.Response {
+        // Each step goes to the system log and, when Foundry listens, into henge.log, so a hang shows where it stopped.
+        let sender = HelperLogSender(port: request.logPort)
+        let started = Date()
+        let report: (String) -> Void = { line in
+            NSLog("[HengeJIT] %@", line)
+            sender?.send(String(format: "+%.1fs %@", Date().timeIntervalSince(started), line))
+        }
+        report("\(request.operation.rawValue): helper pid \(getpid()) running")
         let manager = FileManager.default
         let root = manager.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("StikJIT", isDirectory: true)
@@ -19,15 +27,22 @@ private enum HengeJITWork {
         var configuration = StikJIT.Configuration.default
         /// Appended to the reply so Henge's log shows how the port was chosen.
         var portNote = ""
-        var needsScan = false
+        /// Every port worth trying before the scan, this device's own advertisement first.
+        var portCandidates: [UInt16] = []
+        var checkPort = false
         if let rsdPort = request.rsdPort {
+            // Henge's lookup can see another device's service first too, so its port is a hint, not an answer.
             configuration.rsdPort = rsdPort
+            portCandidates = [rsdPort]
+            checkPort = request.operation != .resetDDI
         } else if request.operation != .resetDDI {
             // Henge found no advertised port. StikJIT's 49152 is closed when the device picked another at boot.
             let lookup = RSDPortResolver.resolve()
-            NSLog("[HengeJIT] RemotePairing port: %@", lookup.detail)
-            if let port = lookup.port { configuration.rsdPort = port } else { needsScan = true }
-            portNote = " [helper port lookup: \(lookup.detail); using \(configuration.rsdPort)]"
+            report("RemotePairing port: \(lookup.detail)")
+            portCandidates = lookup.candidates
+            if let port = lookup.port { configuration.rsdPort = port }
+            portNote = " [helper port lookup: \(lookup.detail)]"
+            checkPort = true
         }
 
         do {
@@ -45,12 +60,18 @@ private enum HengeJITWork {
             let pairingURL = root.appendingPathComponent("pairingFile-\(UUID().uuidString).plist")
             try pairingData.write(to: pairingURL, options: .atomic)
             defer { try? manager.removeItem(at: pairingURL) }
-            if needsScan {
-                if let port = findRSDPort(pairingFile: pairingURL, base: configuration) {
+            if checkPort {
+                report("checking RemotePairing ports")
+                if let port = findWorkingPort(candidates: portCandidates, lookedUp: request.rsdPort == nil,
+                                              pairingFile: pairingURL, base: configuration) {
                     configuration.rsdPort = port
-                    portNote += " [port scan: using \(port)]"
+                    // StikJIT 2.0 looks the port up again unless told not to, and could replace this checked one.
+                    configuration.automaticallyDiscoverRSDPort = false
+                    report("using port \(port)")
+                    portNote += " [using port \(port)]"
                 } else {
-                    portNote += " [port scan: no RemotePairing port found]"
+                    report("no working RemotePairing port found")
+                    portNote += " [no working RemotePairing port found]"
                 }
             }
 
@@ -58,7 +79,7 @@ private enum HengeJITWork {
             case .prepare:
                 let readiness = StikJIT.prepareDevice(
                     pairingFile: pairingURL, paths: paths, configuration: configuration,
-                    progress: { NSLog("[HengeJIT] prepare: %@", String(describing: $0)) })
+                    progress: { if let line = stageLine($0) { report(line) } })
                 switch readiness {
                 case .ready(let security):
                     return .init(success: true,
@@ -75,8 +96,13 @@ private enum HengeJITWork {
                       let scriptBase64 = request.scriptBase64, !scriptBase64.isEmpty else {
                     throw NSError(domain: "HengeJITHelper", code: 2,
                                   userInfo: [NSLocalizedDescriptionKey:
-                                    "The target process or Henge's JIT script was not provided."])
+                                    "The target process or Foundry's JIT script was not provided."])
                 }
+                report("enable: target pid \(targetPID), device \(configuration.deviceAddress):\(configuration.rsdPort), "
+                     + "TXM \(StikJIT.isTXMPresent.map { $0 ? "yes" : "no" } ?? "unknown")")
+                // StikJIT reports nothing between a ready device and its script starting: no line after "prepare: ready"
+                // and before "Running …" means it is stuck opening the RSD tunnel or the debugproxy service.
+                var sawScript = false
                 try StikJIT.enableJIT(
                     targetPID: targetPID,
                     pairingFile: pairingURL,
@@ -84,37 +110,80 @@ private enum HengeJITWork {
                     configuration: configuration,
                     script: .customBase64(scriptBase64),
                     forceScript: true,
-                    preparationProgress: { NSLog("[HengeJIT] prepare: %@", String(describing: $0)) },
-                    progress: { NSLog("[HengeJIT] %@", $0) })
-                return .init(success: true, message: "Henge detached cleanly from its built-in JIT helper." + portNote,
+                    preparationProgress: { stage in
+                        if let line = stageLine(stage) { report(line) }
+                        if case .ready = stage { report("enable: opening the RSD tunnel and debugproxy") }
+                    },
+                    progress: { line in
+                        if !sawScript { sawScript = true; report("enable: debugproxy answered") }
+                        report("script: \(line)")
+                    })
+                report("enable: detached")
+                return .init(success: true, message: "Foundry detached cleanly from its built-in JIT helper." + portNote,
                              txmPresent: StikJIT.isTXMPresent)
             case .resetDDI:
                 preconditionFailure("Handled above")
             }
         } catch {
+            report("\(request.operation.rawValue) failed: \(error.localizedDescription)")
             return .init(success: false, message: error.localizedDescription + portNote,
                          txmPresent: StikJIT.isTXMPresent)
         }
     }
 
+    /// One line per preparation stage; download and mount progress only at the start, so they don't flood the log.
+    private static func stageLine(_ stage: StikJIT.PreparationStage) -> String? {
+        switch stage {
+        case .downloadingDDI(let fraction, let status):
+            return fraction == 0 ? "prepare: downloading the Developer Disk Image (\(status))" : nil
+        case .mountingDDI(let fraction):
+            return fraction == 0 ? "prepare: mounting the Developer Disk Image" : nil
+        default:
+            return "prepare: \(String(describing: stage))"
+        }
+    }
+
     private static let lastPortKey = "henge.lastRSDPort"
 
-    /// The last port that worked, then every open port in iOS's range, each probed with a real StikJIT call.
-    /// The port changes at each reboot of the device, so a stale remembered one just falls through to the scan.
-    private static func findRSDPort(pairingFile: URL, base: StikJIT.Configuration) -> UInt16? {
+    /// The last port that worked, then every advertised port, then every open port in iOS's range, each probed
+    /// with a real StikJIT call. The port changes at each reboot of the device, so a stale remembered one just
+    /// falls through. Bonjour alone is not enough: every device on the network advertises the same service, and
+    /// a Mac or another iPhone is often resolved first (see RSDPortResolver).
+    private static func findWorkingPort(candidates: [UInt16], lookedUp: Bool,
+                                        pairingFile: URL, base: StikJIT.Configuration) -> UInt16? {
         func works(_ port: UInt16) -> Bool {
             var probe = base
             probe.rsdPort = port
+            probe.automaticallyDiscoverRSDPort = false
             probe.connectionTimeout = 2
             return (try? StikJIT.isDDIMounted(pairingFile: pairingFile, configuration: probe)) != nil
         }
+        func remember(_ port: UInt16) -> UInt16 {
+            UserDefaults.standard.set(Int(port), forKey: lastPortKey)
+            return port
+        }
+        var tried = Set<UInt16>()
         let last = UInt16(exactly: UserDefaults.standard.integer(forKey: lastPortKey)) ?? 0
-        if last != 0, works(last) { return last }
+        if last != 0, tried.insert(last).inserted, works(last) { return last }
+
+        // Henge's own lookup and this one can both see another device's service first, so the port a caller
+        // passes is only a hint: every advertised port is tried before scanning.
+        var advertised: [UInt16] = []
+        if !lookedUp {
+            let lookup = RSDPortResolver.resolve()
+            NSLog("[HengeJIT] RemotePairing port: %@", lookup.detail)
+            advertised = lookup.candidates
+        }
+        for port in candidates + advertised where tried.insert(port).inserted {
+            if works(port) { return remember(port) }
+        }
+
         let open = RSDPortScanner.openPorts(host: base.deviceAddress)
         NSLog("[HengeJIT] open ports: %@", open.map(String.init).joined(separator: ","))
-        guard let port = open.first(where: works) else { return nil }
-        UserDefaults.standard.set(Int(port), forKey: lastPortKey)
-        return port
+        for port in open where tried.insert(port).inserted {
+            if works(port) { return remember(port) }
+        }
+        return nil
     }
 }
 
@@ -132,7 +201,7 @@ final class HengeJITHelperHandler: NSObject, NSExtensionRequestHandling {
             if let data, let request = try? JSONDecoder().decode(HengeJITRequest.self, from: data) {
                 response = HengeJITWork.handle(request)
             } else {
-                response = .init(success: false, message: "Henge's JIT helper received no request.",
+                response = .init(success: false, message: "Foundry's JIT helper received no request.",
                                  txmPresent: nil)
             }
             let item = NSExtensionItem()
