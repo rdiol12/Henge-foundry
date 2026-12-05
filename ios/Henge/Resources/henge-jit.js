@@ -15,18 +15,56 @@ const legacyCommands = {
 let tid, x0, x1, x16, pc;
 
 let detached = false;
+// Set when the script stops without detaching. It is thrown at the end so StikJIT
+// reports an error to the caller instead of a clean detach.
+let failure = null;
 let pid = get_pid();
 log(`pid = ${pid}`);
-let attachResponse = send_command(`vAttach;${pid.toString(16)}`);
+// Ask debugserver to say why it refuses, as "E96;<hex text>" instead of a bare "E96".
+// Older debugservers answer "" here and refuse with a bare code as before.
+let errorStrings = send_command(`QErrorStringInPacketSupported`);
+log(`QErrorStringInPacketSupported = ${errorStrings}`);
+let attachResponse;
+try {
+    attachResponse = send_command(`vAttach;${pid.toString(16)}`);
+} catch (error) {
+    failure = `JIT_ATTACH_FAILED: debugserver connection closed while attaching: ${error}`;
+    log(failure);
+    detached = true;
+}
 log(`attach_response = ${attachResponse}`);
-    
+// vAttach must return a GDB stop packet. E96 (or any E.. reply) is
+// an attach refusal, not permission to send 'c'. Continuing after E96
+// caused "Socket(Custom { kind: NotConnected })" and a misleading success screen.
+if (!detached && (typeof attachResponse !== "string" || !/^T[0-9a-f]{2}/i.test(attachResponse))) {
+    // Worded so Foundry's advice (JITNetworkAdvice) does not mistake it for a Disk Image or pairing problem.
+    failure = `JIT_ATTACH_FAILED: the device's debugserver refused to attach (vAttach returned ${describeError(attachResponse)}). JIT was NOT enabled.`;
+    log(failure);
+    detached = true;
+}
+
 let totalBreakpoints = 0;
+let nextStop = null;
 while (!detached) {
     totalBreakpoints++;
     log(`Handling breakpoint ${totalBreakpoints}`);
     
-    let brkResponse = send_command(`c`);
+    let brkResponse;
+    try {
+        // a signal passed on below is answered with the next stop, so use that instead of resuming again
+        brkResponse = nextStop !== null ? nextStop : send_command(`c`);
+    } catch (error) {
+        failure = `JIT_CONNECTION_LOST: debugserver disconnected: ${error}. JIT was NOT confirmed.`;
+        log(failure);
+        break;
+    }
+    nextStop = null;
     log(`brkResponse = ${brkResponse}`);
+    if (typeof brkResponse !== "string" || !/^T[0-9a-f]{2}/i.test(brkResponse)) {
+        failure = `JIT_CONNECTION_LOST: expected a stop packet but received ${brkResponse}; stopping instead of sending more commands.`;
+        log(failure);
+        break;
+    }
     
     let tmpMatch = /T[0-9a-f]+thread:(?<tid>[0-9a-f]+);/.exec(brkResponse);
     tid = tmpMatch ? tmpMatch.groups['tid'] : null;
@@ -35,8 +73,9 @@ while (!detached) {
     tmpMatch = /10:(?<reg>[0-9a-f]{16});/.exec(brkResponse);
     x16 = tmpMatch ? tmpMatch.groups['reg'] : null;
     if (!tid || !pc || !x16) {
-        log(`Failed to extract registers: tid=${tid}, pc=${pc}, x16=${x16}`);
-        continue;
+        failure = `Failed to extract registers: tid=${tid}, pc=${pc}, x16=${x16}; stopping to avoid an invalid debugger command.`;
+        log(failure);
+        break;
     }
     pc = littleEndianHexStringToNumber(pc);
     x16 = littleEndianHexStringToNumber(x16);
@@ -44,6 +83,23 @@ while (!detached) {
     let instructionResponse = send_command(`m${pc.toString(16)},4`);
     log(`instruction at pc: ${instructionResponse}`);
     let instrU32 = littleEndianHexToU32(instructionResponse);
+    if (!isBrk(instrU32)) {
+        // a real signal or exception, not one of our traps: give it back to the thread and let it run
+        tmpMatch = /^T(?<sig>[0-9a-f]{2})/i.exec(brkResponse);
+        if (!tmpMatch) {
+            log(`Stopped on something that is not a brk and has no signal: ${brkResponse}`);
+            continue;
+        }
+        log(`Not a brk (instruction 0x${instrU32.toString(16)}); resuming with signal ${tmpMatch.groups['sig']}`);
+        try {
+            nextStop = send_command(`vCont;S${tmpMatch.groups['sig']}:${tid}`);
+        } catch (error) {
+            failure = `JIT_CONNECTION_LOST: debugserver disconnected: ${error}. JIT was NOT confirmed.`;
+            log(failure);
+            break;
+        }
+        continue;
+    }
     let brkImmediate = extractBrkImmediate(instrU32);
     log(`BRK immediate: 0x${brkImmediate.toString(16)} (${brkImmediate})`);
     if (legacyCommands[brkImmediate] != undefined) {
@@ -53,8 +109,9 @@ while (!detached) {
         tmpMatch = /01:(?<reg>[0-9a-f]{16});/.exec(brkResponse);
         x1 = tmpMatch ? tmpMatch.groups['reg'] : null;
         if (!x0 || !x1) {
-            log(`Failed to extract registers: x0=${x0}, x1=${x1}`);
-            continue;
+            failure = `Failed to extract registers: x0=${x0}, x1=${x1}; stopping to avoid an invalid debugger command.`;
+            log(failure);
+            break;
         }
         x0 = littleEndianHexStringToNumber(x0);
         x1 = littleEndianHexStringToNumber(x1);
@@ -71,6 +128,10 @@ while (!detached) {
         log(`Skipping breakpoint: brk immediate 0x${brkImmediate.toString(16)} was not handled by this script. You could add it by evaluating legacyCommands[0x${brkImmediate.toString(16)}] = yourFunction;`);
         continue;
     }
+}
+
+if (failure) {
+    throw new Error(failure);
 }
 
 function JIT26Detach() {
@@ -102,7 +163,7 @@ function JIT26NewBreakpoints(brkResponse) {
 
 // brk 0x69
 function JIT26HandleBrk0x69(brkResponse) {
-    let putX0Response = send_command(`P0=E0000069;thread:${tid};`);
+    let putX0Response = send_command(`P0=${numberToLittleEndianHexString(0x690000E0n)};thread:${tid};`);
     log(`putX0Response = ${putX0Response}`);
 }
 
@@ -151,31 +212,44 @@ function JIT26PrepareRegion(brkResponse) {
 
 // utilities
 function littleEndianHexStringToNumber(hexStr) {
+    if (!/^[0-9a-f]{16}$/i.test(hexStr)) {
+        throw new Error(`Invalid 64-bit register: ${hexStr}`);
+    }
     const bytes = [];
     for (let i = 0; i < hexStr.length; i += 2) {
-        bytes.push(parseInt(hexStr.substr(i, 2), 16));
+        bytes.push(parseInt(hexStr.slice(i, i + 2), 16));
     }
     let num = 0n;
-    for (let i = 4; i >= 0; i--) {
+    for (let i = 7; i >= 0; i--) {
         num = (num << 8n) | BigInt(bytes[i]);
     }
     return num;
 }
 
 function numberToLittleEndianHexString(num) {
+    num = BigInt.asUintN(64, num);
     const bytes = [];
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 8; i++) {
         bytes.push(Number(num & 0xFFn));
         num >>= 8n;
-    }
-    while (bytes.length < 8) {
-        bytes.push(0);
     }
     return bytes.map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
 function littleEndianHexToU32(hexStr) {
     return parseInt(hexStr.match(/../g).reverse().join(''), 16);
+}
+
+// "E96;6e6f20..." -> "E96 (no such process)"; anything else is shown as it is.
+function describeError(response) {
+    if (typeof response !== "string") return `${response}`;
+    const match = /^(E[0-9a-f]{2});([0-9a-f]+)$/i.exec(response);
+    if (!match) return response;
+    return `${match[1]} (${hexToAscii(match[2])})`;
+}
+
+function isBrk(u32) {
+    return ((u32 & 0xFFE0001F) >>> 0) === 0xD4200000;
 }
 
 function extractBrkImmediate(u32) {
