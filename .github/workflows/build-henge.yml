@@ -11,11 +11,15 @@
 # your certificate carries it, and Henge falls back to file-backed guest RAM
 # without it.
 
-name: Build Henge IPA
+name: Build Foundry IPA
 
 # Manual only (Actions tab > Build Henge IPA > Run workflow): pushes to main don't build an IPA.
 on:
   workflow_dispatch: {}
+
+# Each run publishes a GitHub release with the .ipa and .tipa attached as plain files (not zipped artifacts).
+permissions:
+  contents: write
 
 env:
   HUSK: ${{ github.workspace }}/Husk
@@ -107,24 +111,50 @@ jobs:
         working-directory: Henge
         run: make ios-lib
 
-      - name: Package Henge.ipa
+      # The Xcode build reads ios/Henge/Info.plist, which still names Henge 0.3.0. Take Foundry's name and version from
+      # henge-project.json (what the on-phone build uses) and give every run its own build number and tag.
+      - name: Name and number this build
+        id: version
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          SHORT=$(plutil -extract info.CFBundleShortVersionString raw -o - henge-project.json)
+          BASE=$(plutil -extract info.CFBundleVersion raw -o - henge-project.json)   # e.g. 101.207
+          BUILD="${BASE%%.*}.$(( ${BASE#*.} + ${{ github.run_number }} ))"             # 101.207 + run 3 -> 101.210
+          plutil -replace CFBundleDisplayName -string Foundry ios/Henge/Info.plist
+          # The JIT helper extension must carry the same version as the app, or iOS warns or refuses to install it.
+          for PLIST in ios/Henge/Info.plist ios/HengeJITHelper/Info.plist; do
+            plutil -replace CFBundleShortVersionString -string "$SHORT" "$PLIST"
+            plutil -replace CFBundleVersion -string "$BUILD" "$PLIST"
+          done
+          echo "short=$SHORT" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "tag=v$SHORT-$BUILD" >> "$GITHUB_OUTPUT"
+          echo "Foundry $SHORT ($BUILD)"
+
+      - name: Package Foundry.ipa
         working-directory: Henge
         run: zsh ios/scripts/package_ipa.sh
 
-      - name: Upload Henge.ipa
-        uses: actions/upload-artifact@v4
-        with:
-          name: Henge-ipa-${{ github.sha }}
-          path: /Users/runner/Desktop/Henge.ipa
-          if-no-files-found: error
-
-      - name: Package Henge.tipa
+      - name: Package Foundry.tipa
         working-directory: Henge
         run: zsh ios/scripts/package_ipa.sh --trollstore
 
-      - name: Upload Henge.tipa
-        uses: actions/upload-artifact@v4
-        with:
-          name: Henge-tipa-${{ github.sha }}
-          path: /Users/runner/Desktop/Henge.tipa
-          if-no-files-found: error
+      - name: Publish the release
+        working-directory: Henge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          SHORT: ${{ steps.version.outputs.short }}
+          BUILD: ${{ steps.version.outputs.build }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/release"
+          mkdir -p "$OUT"
+          cp "$HOME/Desktop/Henge.ipa" "$OUT/Foundry-$SHORT-$BUILD-unsigned.ipa"
+          cp "$HOME/Desktop/Henge.tipa" "$OUT/Foundry-$SHORT-$BUILD.tipa"
+          gh release create "$TAG" "$OUT"/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Foundry $SHORT ($BUILD)" \
+            --notes "Built by GitHub Actions run ${{ github.run_number }} from ${GITHUB_REF_NAME} @ ${GITHUB_SHA::12}. Unsigned: sideload the .ipa with SideStore or AltStore, or install the .tipa with TrollStore."
